@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026.12.23.1610 — Scene brightness test build
+
+- Set the requested scene brightness before switching on an H619A or H619C strip that reports off over LAN.
+
 ## 2026.12.23.1145 — Explicit power-on test build
 
 - Turn on H619A and H619C before applying brightness or effects so Home Assistant shows them as on while playing a scene.
