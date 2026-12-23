@@ -1,4 +1,4 @@
-# Govee to MQTT (Revived): seventy-fifth pre-release
+# Govee to MQTT (Revived): seventy-eighth pre-release
 
 Based on [wez/govee2mqtt](https://github.com/wez/govee2mqtt) `2026.03.25-ab9deb66`.
 
@@ -29,6 +29,54 @@ cannot recover by itself, and relies on being restarted.
 
 References such as `wez#739` are issues and pull requests in
 [wez/govee2mqtt](https://github.com/wez/govee2mqtt).
+
+## New since the seventy-seventh pre-release
+
+* **Borrow scenes from another model.** A new setting, empty by default
+  (`extra_scene_models`, `GOVEE_EXTRA_SCENE_MODELS`). List a model there, such
+  as `H608B`, and your other lights on the LAN also get its scenes, with the
+  model in the name: `Bonfire (H608B)`. A borrowed scene always goes over the
+  LAN, and may look different on your light or do nothing. With the setting
+  empty, nothing changes. From mnbf9rca, who tried two scenes of the H608B on
+  H619A and H619C strips (#74). See
+  [Scenes from other models](docs/CONFIG.md#scenes-from-other-models).
+
+Wueschli has since confirmed that Ocean starts the ripple light of their H60B0
+(#72).
+
+## New since the seventy-sixth pre-release
+
+* **H6079 Floor Lamp Pro: a segment that misses a command gets it once more.**
+  When all 14 segments were switched off one after another, Govee's service
+  answered "success" each time, but three stayed on. The lamp's own report shows
+  which ones, so the bridge now sends those once more. It does so only if the
+  segment still shows what it did before the command, and not if the lamp has
+  since been given another command, plays a scene, or is off. This needs the
+  account sign-in, as the report comes that way. **Not tried on the lamp.**
+  Found from the log of iskiselev (#70).
+* **H6079: brightness set on several segments at once goes in one request,** and
+  the slider of a segment no longer jumps back for a few seconds until the lamp
+  has reported.
+
+## New since the seventy-fifth pre-release
+
+* **H6054: brightness no longer stops at 35%.** Since the pre-release that made
+  its colours work (14 December), brightness went to the H6054 as 0 to 100 over
+  Govee's account connection, where the lamp counts from 20 to 254. Setting 100%
+  read back as 35%, and a scene saved from that got darker each time it was
+  applied. It is now sent on the lamp's own scale. **Not tried on an H6054**, so
+  tell us if it is too bright or too dim. Found by pcmike (#73).
+* **H60B0: scenes over the LAN start the ripple light.** After a white scene, a
+  scene such as Ocean lit the ripple light but left it standing still, unlike
+  the Govee app. Scenes are now packed the way that sets it moving. From
+  Wueschli, who tried the packets by hand on their lamp (#72). The same packing
+  is used for a model we have no rule for, if its scenes are wrapped in the same
+  way; that has not been tried.
+* **H6079 Floor Lamp Pro: segments follow the base and the pillar.** Segments 1
+  to 9 are the pillar and 10 to 14 the base. With only one of the two on, the
+  segments of the other now show as off. Turning a segment on while the lamp is
+  off now turns the lamp on, and turning one on while only its part is off turns
+  that part on; before, nothing happened. From iskiselev (#70).
 
 ## New since the seventy-fourth pre-release
 

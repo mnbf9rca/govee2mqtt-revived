@@ -15,6 +15,8 @@ use crate::platform_api::{
 use crate::service::quirks::{
     resolve_quirk, LocalSegmentProtocol, Quirk, ZoneLightSpec, BULB, DEFAULT_COLOR_TEMP_RANGE,
 };
+use crate::service::segment_batch::{SegmentRequest, SegmentSetting};
+use crate::service::segment_resend::{MissedSegments, SentSegments};
 use crate::service::state::SceneCatalogCache;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -31,7 +33,19 @@ const SCENE_COMMAND_SETTLE: Duration = Duration::from_secs(2);
 
 /// The mode a light reports (`aa 05 15`) while it shows a solid colour or
 /// colour temperature. Seen on the H2800, H607C and H7020.
-const SOLID_COLOUR_MODE: u8 = 0x15;
+pub(crate) const SOLID_COLOUR_MODE: u8 = 0x15;
+
+/// How many of the H6079's segments are on its pillar; the rest are its base
+const FLOOR_LAMP_PILLAR_SEGMENTS: u32 = 9;
+
+/// What keeps a segment dark, see `Device::segment_wake`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentWake {
+    /// The whole lamp is off
+    Lamp,
+    /// The part of the lamp that this Platform API toggle switches is off
+    Part(&'static str),
+}
 
 /// How many positions the zone lights cover: ambient 0..8, wall 8..16 and
 /// the desk at 16.
@@ -42,9 +56,9 @@ pub const ZONE_LIGHT_POSITIONS: usize = 17;
 /// accept those commands and ignore them.
 const NO_IOT_CONTROL_ENV_VAR: &str = "GOVEE_NO_IOT_CONTROL";
 
-/// Some models take brightness as a percentage but report it on another scale,
-/// to both the Platform API and AWS IoT. Returns what such a model reports at
-/// 1% and at 100%.
+/// Some models take brightness as a percentage from the Platform API but report
+/// it on another scale, to both the Platform API and AWS IoT. Returns what such
+/// a model reports at 1% and at 100%.
 fn brightness_report_range(sku: &str) -> Option<(u32, u32)> {
     match sku {
         // wez/govee2mqtt#756: 1% reads as 20, 50% as 136, 100% as 254
@@ -66,6 +80,20 @@ pub(crate) fn reported_brightness_percent(sku: &str, reported: u32) -> u8 {
             (1 + (above * 99 + span / 2) / span) as u8
         }
         _ => reported as u8,
+    }
+}
+
+/// The number to send over AWS IoT for a brightness in percent. Unlike the
+/// Platform API, which takes a percentage from every model, AWS IoT takes the
+/// scale that the model reports: an H6054 that was sent 100 reported 100, which
+/// is 35% (fleshinachair/govee2mqtt-revived#73). Zero stays zero.
+pub(crate) fn iot_brightness_to_send(sku: &str, percent: u8) -> u8 {
+    match brightness_report_range(sku) {
+        Some((low, high)) if percent > 0 => {
+            let above = u32::from(percent.min(100)) - 1;
+            (low + (above * (high - low) + 49) / 99) as u8
+        }
+        _ => percent,
     }
 }
 
@@ -338,6 +366,9 @@ pub struct Device {
     /// Last known colour of each zone light position (`aa a5` reports, or what
     /// the bridge itself last set)
     segment_colors: [Option<SegmentColor>; ZONE_LIGHT_POSITIONS],
+    /// Segment commands sent through Govee's cloud that the lamp's own report
+    /// has not confirmed yet, see `take_missed_segments`
+    sent_segments: SentSegments,
     /// Colour temperature last set on each white zone light, by slug. The lamp
     /// never reports it.
     zone_kelvin: Vec<(&'static str, u32)>,
@@ -753,10 +784,36 @@ impl Device {
         self.sku == "H6079"
     }
 
+    /// What has to be switched on before a segment of such a lamp can light up,
+    /// or `None` if nothing is known to be off. The first nine segments of an
+    /// H6079 are its pillar and the other five its base, and each of those two
+    /// has a switch of its own (fleshinachair/govee2mqtt-revived#70).
+    pub fn segment_wake(&self, segment: u32) -> Option<SegmentWake> {
+        if !self.reports_segment_colors_as_state() {
+            return None;
+        }
+        if !self.device_state()?.on {
+            return Some(SegmentWake::Lamp);
+        }
+        let lights = self.floor_lamp_lights?;
+        // A lamp that is on has at least one of the two lit, so this report is
+        // from before it was switched on
+        if !lights.base && !lights.pillar {
+            return None;
+        }
+        let (lit, instance) = if segment < FLOOR_LAMP_PILLAR_SEGMENTS {
+            (lights.pillar, "pillarLightToggle")
+        } else {
+            (lights.base, "baseLightToggle")
+        };
+        (!lit).then_some(SegmentWake::Part(instance))
+    }
+
     /// The colour to send for a command to one segment of such a lamp.
     /// `explicit` is the colour the command names. "Off" is black, and not
-    /// sent to a lamp that is off, as it could wake it. "On" without a colour
-    /// brings a segment that is black back as white.
+    /// sent to a segment that is dark because the lamp, or its part of the
+    /// lamp, is off, as it could wake it. "On" without a colour brings a
+    /// segment that is black back as white.
     pub fn segment_color_to_send(
         &self,
         segment: u32,
@@ -768,7 +825,7 @@ impl Device {
         }
         if !wants_on {
             let lamp_is_on = self.device_state().is_some_and(|state| state.on);
-            return lamp_is_on.then_some((0, 0, 0));
+            return (lamp_is_on && self.segment_wake(segment).is_none()).then_some((0, 0, 0));
         }
         explicit.or_else(|| {
             self.segment_color(segment)
@@ -881,6 +938,61 @@ impl Device {
                 self.set_zone_kelvin(zone.slug, kelvin);
             }
         }
+    }
+
+    /// Records a request that Govee's cloud accepted, for a lamp that reports
+    /// its segments. `generation` is the control generation it was sent with.
+    /// If `is_checked`, the lamp's next report is compared with it.
+    pub fn note_cloud_segments(
+        &mut self,
+        request: &SegmentRequest,
+        generation: u64,
+        is_checked: bool,
+        now: Instant,
+    ) {
+        if !self.reports_segment_colors_as_state() {
+            return;
+        }
+        let setting = request.setting();
+        self.sent_segments.follow(generation);
+        if is_checked {
+            for segment in request.segments() {
+                let known = self.segment_color(*segment);
+                self.sent_segments.note(*segment, setting, known, now);
+            }
+        }
+        self.assume_cloud_segments(request.segments(), setting);
+    }
+
+    fn assume_cloud_segments(&mut self, segments: &[u32], setting: SegmentSetting) {
+        match setting {
+            SegmentSetting::Colour(rgb) => self.assume_cloud_segments_rgb(segments, rgb),
+            SegmentSetting::Brightness(percent) => {
+                self.assume_cloud_segments_brightness(segments, percent)
+            }
+        }
+    }
+
+    /// The segment commands that Govee accepted but the lamp did not carry
+    /// out, going by its own report, which must have been stored already. Each
+    /// is returned once, to be sent once more, and until then the segments
+    /// keep showing what was asked for. A segment that is dark because the
+    /// lamp, or its part of it, was switched off since is left alone: a command
+    /// could wake it.
+    pub fn take_missed_segments(
+        &mut self,
+        reported: &[(u32, SegmentColor)],
+        now: Instant,
+    ) -> Option<MissedSegments> {
+        let mut missed = self.sent_segments.take_missed(reported, now);
+        let lamp_is_on = self.device_state().is_some_and(|state| state.on);
+        missed
+            .settings
+            .retain(|(segment, _)| lamp_is_on && self.segment_wake(*segment).is_none());
+        for (segment, setting) in &missed.settings {
+            self.assume_cloud_segments(&[*segment], *setting);
+        }
+        (!missed.settings.is_empty()).then_some(missed)
     }
 
     /// Records what a request to Govee's cloud set, for a lamp whose segments
@@ -2423,6 +2535,69 @@ mod test {
         );
     }
 
+    /// fleshinachair/govee2mqtt-revived#70: with only the base on, the segments
+    /// of the pillar are dark
+    #[test]
+    fn a_segment_of_an_h6079_is_dark_while_its_part_of_the_lamp_is_off() {
+        let lamp = |on| LanDeviceStatus {
+            on,
+            brightness: 100,
+            color: DeviceColor::default(),
+            color_temperature_kelvin: 0,
+            mode: None,
+        };
+        let pillar = Some(SegmentWake::Part("pillarLightToggle"));
+        let base = Some(SegmentWake::Part("baseLightToggle"));
+        let mut device = Device::new("H6079", "AA:BB:CC:DD:EE:FF:60:79");
+
+        // Nothing is known yet
+        assert_eq!(device.segment_wake(0), None);
+
+        device.set_iot_device_status(lamp(false));
+        for segment in [0, 8, 9, 13] {
+            assert_eq!(device.segment_wake(segment), Some(SegmentWake::Lamp));
+        }
+
+        device.set_iot_device_status(lamp(true));
+        for (lights, segment, expected) in [
+            ((true, true), 0, None),
+            ((true, true), 13, None),
+            ((true, false), 0, pillar),
+            ((true, false), 8, pillar),
+            ((true, false), 9, None),
+            ((false, true), 8, None),
+            ((false, true), 9, base),
+            ((false, true), 13, base),
+            // Left over from when the lamp was off
+            ((false, false), 0, None),
+            ((false, false), 13, None),
+        ] {
+            let (base, pillar) = lights;
+            device.set_floor_lamp_lights(NotifyFloorLampLights { base, pillar });
+            assert_eq!(
+                device.segment_wake(segment),
+                expected,
+                "{lights:?} {segment}"
+            );
+        }
+
+        // Off is not sent to a segment that is dark already
+        device.set_floor_lamp_lights(NotifyFloorLampLights {
+            base: true,
+            pillar: false,
+        });
+        assert_eq!(device.segment_color_to_send(0, false, None), None);
+        assert_eq!(
+            device.segment_color_to_send(9, false, None),
+            Some((0, 0, 0))
+        );
+
+        // Another model has no such parts
+        let mut other = Device::new("H6199", "AA:BB:CC:DD:EE:FF:61:99");
+        other.set_iot_device_status(lamp(false));
+        assert_eq!(other.segment_wake(0), None);
+    }
+
     /// fleshinachair/govee2mqtt-revived#69
     #[test]
     fn only_an_h7145_is_asked_for_its_tank() {
@@ -2507,6 +2682,29 @@ mod test {
         assert_eq!(reported_brightness_percent("H6054", 0), 0);
         // Other models are left alone
         assert_eq!(reported_brightness_percent("H6072", 50), 50);
+    }
+
+    /// fleshinachair/govee2mqtt-revived#73: 100 was sent and read back as 35%,
+    /// so that a scene saved from it went to 35, then 7, then 1
+    #[test]
+    fn h6054_brightness_goes_over_iot_on_the_scale_it_reports() {
+        assert_eq!(reported_brightness_percent("H6054", 100), 35);
+        assert_eq!(reported_brightness_percent("H6054", 35), 7);
+
+        assert_eq!(iot_brightness_to_send("H6054", 100), 254);
+        assert_eq!(iot_brightness_to_send("H6054", 50), 136);
+        assert_eq!(iot_brightness_to_send("H6054", 1), 20);
+        assert_eq!(iot_brightness_to_send("H6054", 0), 0);
+        assert_eq!(iot_brightness_to_send("H6054", 255), 254);
+        for percent in 1..=100 {
+            let sent = iot_brightness_to_send("H6054", percent);
+            assert_eq!(reported_brightness_percent("H6054", sent.into()), percent);
+        }
+
+        // Other models go on taking a percentage
+        for percent in [0, 1, 50, 100] {
+            assert_eq!(iot_brightness_to_send("H6072", percent), percent);
+        }
     }
 
     /// wez/govee2mqtt#756, with the reporter's readings
