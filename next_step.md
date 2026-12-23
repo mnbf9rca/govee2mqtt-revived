@@ -37,7 +37,44 @@ After 1.0, fixes are still released as soon as they are ready.
 
 ---
 
-## Status: seventy-fifth pre-release
+## Status: seventy-eighth pre-release
+
+On 2026-12-23: fork PR 74 from mnbf9rca, `extra_scene_models`: lights are also
+offered the scenes of other models, labelled `Bonfire (H608B)` and sent over the
+LAN only. Added on top: only lights on the LAN are offered them (Next Scene
+stopped at the first one elsewhere), and `State::borrowed_scenes` keeps them in
+memory for a day (5 minutes after a failure), as the list is looked up at every
+state change. Known gap: a solid colour picked in the Govee app does not end the
+name of a borrowed scene, as for a DIY scene.
+
+---
+
+## Earlier status: seventy-seventh pre-release
+
+On 2026-12-23: H6079 segment commands that Govee accepted but the lamp's own
+report shows it missed are sent once more (`segment_resend.rs`,
+`Device::take_missed_segments`, `State::resend_missed_segments`; fork #70,
+iskiselev's log: 14 "success" replies, segments 7, 13 and 14 still white).
+Compared by "still shows what it did before", dropped after any other command
+(control generation), 60 s, a scene, or the lamp or that part being off.
+Brightness alone on an H6079 segment now goes through the batch as well. Untried
+on the lamp.
+
+---
+
+## Earlier status: seventy-sixth pre-release
+
+On 2026-12-23: H6054 brightness over IoT on the 20 to 254 scale
+(`iot_brightness_to_send`; fork #73, pcmike; caused by the 2026-12-14 quirk,
+inferred from 100 reading back as exactly 35%, untried on the lamp); fork PR 72
+(Wueschli) merged: H60B0 scenes rewrapped as `5a <len - 1>`, also in the
+fallback for unlisted `sceneType` 6 models; H6079 segments follow base and
+pillar (`Device::segment_wake`; fork #70, iskiselev, who does not want the
+"only one segment" option).
+
+---
+
+## Earlier status: seventy-fifth pre-release
 
 On 2026-12-21: three H6079 segment fixes after iskiselev's test of the 74th
 (fork #70): cloud segment commands are remembered (`assume_cloud_segments_*`),

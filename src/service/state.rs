@@ -7,18 +7,21 @@ use crate::lan_api::{
     LanDevice,
 };
 use crate::platform_api::{
-    rate_limit_of, DeviceCapability, DeviceParameters, DeviceType, GoveeApiClient,
+    rate_limit_of, DeviceCapability, DeviceParameters, DeviceType, GoveeApiClient, HttpDeviceInfo,
     MusicModeSettings,
 };
 use crate::scene_speed::SceneSpeed;
 use crate::service::account_login::AccountLogin;
 use crate::service::coordinator::Coordinator;
-use crate::service::device::{lan_scenes_wanted, Device, GroupLight};
+use crate::service::device::{iot_brightness_to_send, lan_scenes_wanted, Device, GroupLight};
 use crate::service::hass::{topic_safe_id, HassClient};
 use crate::service::iot::IotClient;
 use crate::service::iot_drops::{IotDrops, SUSPENDED_FOR};
 use crate::service::poll_backoff::PollBackoff;
-use crate::service::segment_batch::{plan_requests, SegmentRequest, SegmentWish};
+use crate::service::segment_batch::{
+    plan_requests, requests_for, SegmentRequest, SegmentSetting, SegmentWish,
+};
+use crate::service::segment_resend::MissedSegments;
 use crate::temperature::{TemperatureScale, TemperatureValue};
 use crate::undoc_api::{DeviceEntry, GoveeUndocumentedApi, LightEffectCategory, LightEffectEntry};
 use anyhow::Context;
@@ -66,9 +69,28 @@ struct PendingSegment {
     done: tokio::sync::oneshot::Sender<Result<(), String>>,
 }
 
+/// How long the scenes borrowed from a model are kept in memory. They are
+/// looked up at every state change of a light, and the library they come from
+/// can be megabytes long.
+const BORROWED_SCENES_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long until a model is asked for again after its scenes could not be read
+const BORROWED_SCENES_RETRY: Duration = Duration::from_secs(300);
+
+/// The scenes that lights can borrow from one model
+struct BorrowedScenes {
+    /// `None` when the model has none that go over the LAN, or when they could
+    /// not be read
+    category: Option<SceneCatalogCategory>,
+    read_again: Instant,
+}
+
 #[derive(Default)]
 pub struct State {
+    /// The models whose scenes other lights are offered as well
     extra_scene_models: Vec<String>,
+    /// Their scenes, by model
+    borrowed_scenes: Mutex<HashMap<String, BorrowedScenes>>,
     pending_segments: Mutex<HashMap<String, Vec<PendingSegment>>>,
     /// Who was asked for a status when the IoT connection last dropped. Held
     /// only for a moment at a time, never across an await.
@@ -103,6 +125,7 @@ impl State {
         }
     }
 
+    /// The models that this device can borrow scenes from
     fn donors<'a>(&'a self, device: &'a Device) -> impl Iterator<Item = &'a str> {
         self.extra_scene_models
             .iter()
@@ -112,6 +135,8 @@ impl State {
             })
     }
 
+    /// The model and the scene that `label` stands for, if it is the name of a
+    /// borrowed scene, such as "Bonfire (H608B)"
     fn borrowed_scene<'a>(
         &'a self,
         device: &'a Device,
@@ -121,6 +146,38 @@ impl State {
         self.donors(device)
             .find(|sku| *sku == model)
             .map(|sku| (sku, name))
+    }
+
+    /// The scenes that lights can borrow from `model`. The lock is held while
+    /// they are read, so that they are read once, not once for each light.
+    async fn borrowed_scenes_of(&self, model: &str) -> Option<SceneCatalogCategory> {
+        let mut known = self.borrowed_scenes.lock().await;
+        let earlier = known.get(model);
+        if let Some(earlier) = earlier.filter(|e| Instant::now() < e.read_again) {
+            return earlier.category.clone();
+        }
+        let (category, keep_for) = match GoveeUndocumentedApi::get_scenes_for_device(model).await {
+            Ok(library) => {
+                let category = borrowed_category(model, &library);
+                if category.is_none() {
+                    log::warn!("{model} has no scenes for other lights to borrow over the LAN");
+                }
+                (category, BORROWED_SCENES_KEPT)
+            }
+            Err(err) => {
+                log::warn!("Unable to list the scenes to borrow from {model}: {err:#}");
+                let category = earlier.and_then(|e| e.category.clone());
+                (category, BORROWED_SCENES_RETRY)
+            }
+        };
+        known.insert(
+            model.to_string(),
+            BorrowedScenes {
+                category: category.clone(),
+                read_again: Instant::now() + keep_for,
+            },
+        );
+        category
     }
 
     pub async fn set_temperature_scale(&self, scale: TemperatureScale) {
@@ -984,7 +1041,8 @@ impl State {
             if let Some(iot) = self.iot_for_command(device).await {
                 if let Some(info) = &device.undoc_device_info {
                     log::info!("Using IoT API to set {device} brightness");
-                    iot.set_brightness(&info.entry, percent).await?;
+                    let value = iot_brightness_to_send(&device.sku, percent);
+                    iot.set_brightness(&info.entry, value).await?;
                     return Ok(());
                 }
             }
@@ -1980,8 +2038,25 @@ impl State {
             info.segments_per_request("segmentedColorRgb"),
             info.segments_per_request("segmentedBrightness"),
         );
-        let mut recoloured: Vec<u32> = vec![];
-        for request in &requests {
+        self.send_segment_requests(&device, &client, info, &requests, true)
+            .await
+    }
+
+    /// Returns the error for each segment whose request failed. If
+    /// `is_checked`, a segment command that the lamp turns out to have missed
+    /// is sent once more, for a lamp that reports its segments.
+    async fn send_segment_requests(
+        self: &Arc<Self>,
+        device: &Coordinator,
+        client: &GoveeApiClient,
+        info: &HttpDeviceInfo,
+        requests: &[SegmentRequest],
+        is_checked: bool,
+    ) -> HashMap<u32, String> {
+        let mut failed: HashMap<u32, String> = HashMap::new();
+        let mut sent_any = false;
+        let mut recoloured = false;
+        for request in requests {
             let sent = match request {
                 SegmentRequest::Colour { segments, rgb } => {
                     log::info!("Using Platform API to set {device} segments {segments:?} color");
@@ -2000,19 +2075,16 @@ impl State {
             };
             match sent {
                 Ok(_) => {
-                    let mut canonical = self.device_mut(&device.sku, &device.id).await;
-                    match request {
-                        SegmentRequest::Colour { segments, rgb } => {
-                            canonical.assume_cloud_segments_rgb(segments, *rgb);
-                        }
-                        SegmentRequest::Brightness { segments, percent } => {
-                            canonical.assume_cloud_segments_brightness(segments, *percent);
-                        }
-                    }
-                    drop(canonical);
-                    if matches!(request, SegmentRequest::Colour { .. }) {
-                        recoloured.extend_from_slice(request.segments());
-                    }
+                    self.device_mut(&device.sku, &device.id)
+                        .await
+                        .note_cloud_segments(
+                            request,
+                            device.generation(),
+                            is_checked,
+                            Instant::now(),
+                        );
+                    sent_any = true;
+                    recoloured |= matches!(request.setting(), SegmentSetting::Colour(_));
                 }
                 Err(err) => {
                     log::error!(
@@ -2027,12 +2099,88 @@ impl State {
         }
 
         // A solid per-segment color ends any scene the bridge had applied
-        if !recoloured.is_empty() {
+        if recoloured {
             self.device_mut(&device.sku, &device.id)
                 .await
                 .set_active_scene(None);
         }
+        // The lamp announces a change that it carried out, which leads to a
+        // status request, but not one that it missed
+        if sent_any && device.reports_segment_colors_as_state() {
+            self.request_status_soon(device).await;
+        }
         failed
+    }
+
+    /// Asks the lamp for its status, once it has announced no change of mode
+    /// for a moment
+    async fn request_status_soon(self: &Arc<Self>, device: &Device) {
+        let count = self
+            .device_mut(&device.sku, &device.id)
+            .await
+            .note_mode_change();
+        self.request_status_after_mode_change(&device.id, count);
+    }
+
+    /// Sends once more the segment commands that the lamp's own report shows
+    /// it missed, in the background. The lamp is asked for its status again
+    /// afterwards, whatever became of it, as its segments are shown in Home
+    /// Assistant the way they were asked for until then.
+    pub fn resend_missed_segments(self: &Arc<Self>, device_id: &str, missed: MissedSegments) {
+        let state = self.clone();
+        let device_id = device_id.to_string();
+        tokio::spawn(async move {
+            if let Err(err) = state.send_missed_segments(&device_id, &missed).await {
+                log::warn!("Sending the segments that {device_id} missed: {err:#}");
+            }
+            if let Some(device) = state.device_by_id(&device_id).await {
+                state.request_status_soon(&device).await;
+            }
+        });
+    }
+
+    /// Returns false if the lamp was given another command since the segment
+    /// commands: that one owns the decision.
+    async fn send_missed_segments(
+        self: &Arc<Self>,
+        device_id: &str,
+        missed: &MissedSegments,
+    ) -> anyhow::Result<bool> {
+        // Before taking a turn, which would end a fade that has begun since
+        if self.control_generation(device_id).await != missed.generation {
+            return Ok(false);
+        }
+        let device = self
+            .resolve_device_for_control_without_poll(device_id)
+            .await?;
+        if device.generation() != missed.generation.wrapping_add(1) {
+            return Ok(false);
+        }
+        let client = self
+            .get_platform_client()
+            .await
+            .context("the Platform API is not in use")?;
+        let info = device
+            .http_device_info
+            .as_ref()
+            .context("the Platform API does not know the device")?;
+        log::info!(
+            "{device} reports that it missed a command for segments {:?}; sending it once more",
+            missed
+                .settings
+                .iter()
+                .map(|(segment, _)| segment)
+                .collect::<Vec<_>>()
+        );
+        let requests = requests_for(
+            &missed.settings,
+            info.segments_per_request("segmentedColorRgb"),
+            info.segments_per_request("segmentedBrightness"),
+        );
+        // Errors are logged there
+        self.send_segment_requests(&device, &client, info, &requests, false)
+            .await;
+        Ok(true)
     }
 
     /// Real white on whole groups (H706 family), over LAN.
@@ -2264,6 +2412,7 @@ impl State {
         for device in self.devices_by_id.lock().await.values_mut() {
             device.clear_scene_catalog();
         }
+        self.borrowed_scenes.lock().await.clear();
     }
 
     /// Returns the scene catalog with category structure preserved.
@@ -2278,24 +2427,24 @@ impl State {
             .device_by_id(&device.id)
             .await
             .unwrap_or_else(|| device.clone());
-        let mut donors = self.donors(&device).peekable();
+        // A borrowed scene only plays over the LAN. A light that is not there
+        // is not offered any: the Next Scene button would stop for good at the
+        // first one, as it fails.
+        let donors: Vec<&str> = if device.lan_device.is_some() {
+            self.donors(&device).collect()
+        } else {
+            vec![]
+        };
         let mut categories = match self.native_scene_catalog(&device).await {
             Ok(categories) => categories,
-            Err(err) if donors.peek().is_none() => return Err(err),
+            Err(err) if donors.is_empty() => return Err(err),
             Err(err) => {
                 log::warn!("Unable to list native scenes for {device}: {err:#}");
                 vec![]
             }
         };
         for model in donors {
-            match GoveeUndocumentedApi::get_scenes_for_device(model).await {
-                Ok(library) => {
-                    if let Some(category) = borrowed_category(model, &library) {
-                        categories.push(category);
-                    }
-                }
-                Err(err) => log::warn!("Unable to list scenes for {model}: {err:#}"),
-            }
+            categories.extend(self.borrowed_scenes_of(model).await);
         }
         Ok(categories)
     }
@@ -3438,7 +3587,7 @@ fn enrich_scene_names(
 mod tests {
     use super::*;
     use crate::platform_api::test::SceneCatalogFixture;
-    use crate::platform_api::{DeviceCapabilityKind, GoveeApiClient, HttpDeviceInfo};
+    use crate::platform_api::DeviceCapabilityKind;
 
     fn test_scene_catalog_cache(
         platform_signature: Option<String>,
@@ -3538,6 +3687,67 @@ mod tests {
         assert_eq!(scenes[1].name, "Mysterious (H608B)");
     }
 
+    fn test_lan_device(id: &str) -> LanDevice {
+        LanDevice {
+            ip: "127.0.0.1".parse().unwrap(),
+            device: id.to_string(),
+            sku: "H619A".to_string(),
+            ble_version_hard: String::new(),
+            ble_version_soft: String::new(),
+            wifi_version_hard: String::new(),
+            wifi_version_soft: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn borrowed_scenes_are_read_once_and_kept() {
+        let mut donor =
+            SceneCatalogFixture::new(&[], scene_library(&[("Bonfire", &[(1, 5746)])])).await;
+        let target = SceneCatalogFixture::new(&["Native"], vec![]).await;
+        let (mut state, device) = state_with_scene_fixture(&target).await;
+        let model = donor.info.sku.clone();
+        state.extra_scene_models = vec![model.clone()];
+        state
+            .device_mut(&device.sku, &device.id)
+            .await
+            .set_lan_device(test_lan_device(&device.id));
+        let bonfire = [format!("Bonfire ({model})"), "Native".to_string()];
+        let forest = [format!("Forest ({model})"), "Native".to_string()];
+        assert_eq!(state.device_list_scenes(&device).await.unwrap(), bonfire);
+
+        // From memory, not from the library
+        let library = scene_library(&[("Forest", &[(2, 5747)])]);
+        donor.replace_library(library.clone()).await;
+        assert_eq!(state.device_list_scenes(&device).await.unwrap(), bonfire);
+
+        // Due to be read again, but that fails: the ones known stay
+        let read_again = |state: &State| {
+            let mut known = state.borrowed_scenes.try_lock().unwrap();
+            known.get_mut(&model).unwrap().read_again = Instant::now();
+        };
+        donor.fail_library().await;
+        read_again(&state);
+        assert_eq!(state.device_list_scenes(&device).await.unwrap(), bonfire);
+
+        // A failure is not followed by another attempt at the next state change
+        donor.replace_library(library).await;
+        assert_eq!(state.device_list_scenes(&device).await.unwrap(), bonfire);
+        read_again(&state);
+        assert_eq!(state.device_list_scenes(&device).await.unwrap(), forest);
+
+        // The Purge Caches button drops them
+        donor
+            .replace_library(scene_library(&[("Bonfire", &[(1, 5746)])]))
+            .await;
+        state.clear_scene_catalogs().await;
+        assert_eq!(state.device_list_scenes(&device).await.unwrap(), bonfire);
+
+        // A model without scenes adds nothing, and takes nothing away
+        donor.replace_library(vec![]).await;
+        state.clear_scene_catalogs().await;
+        assert_eq!(state.device_list_scenes(&device).await.unwrap(), ["Native"]);
+    }
+
     #[tokio::test]
     async fn borrowed_bonfire_uses_lan_even_with_a_platform_client() {
         use crate::platform_api::test::{capture_server, live_path_guard};
@@ -3574,6 +3784,19 @@ mod tests {
         let state = Arc::new(state);
         let label = format!("Bonfire ({})", donor.info.sku);
         let names = state.device_list_scenes(&device).await.unwrap();
+        assert_eq!(names, ["Native"], "nothing to borrow off the LAN");
+        let before = captured.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let err = state.device_set_scene(&device, &label).await.unwrap_err();
+        assert!(err.to_string().contains("requires a LAN connection"));
+
+        let sock = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        crate::lan_api::set_test_cmd_port(&device.id, sock.local_addr().unwrap().port());
+        device.set_lan_device(test_lan_device(&device.id));
+        state
+            .device_mut(&device.sku, &device.id)
+            .await
+            .set_lan_device(test_lan_device(&device.id));
+        let names = state.device_list_scenes(&device).await.unwrap();
         assert!(names.contains(&label));
         assert!(names.iter().any(|name| name == "Native"));
         let cached = state.device_by_id(&device.id).await.unwrap();
@@ -3581,20 +3804,6 @@ mod tests {
         assert_eq!(catalog.categories.len(), 1);
         assert_eq!(catalog.categories[0].scenes[0].name, "Native");
 
-        let before = captured.lock().unwrap_or_else(|e| e.into_inner()).len();
-        let err = state.device_set_scene(&device, &label).await.unwrap_err();
-        assert!(err.to_string().contains("requires a LAN connection"));
-        let sock = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
-        crate::lan_api::set_test_cmd_port(&device.id, sock.local_addr().unwrap().port());
-        device.set_lan_device(LanDevice {
-            ip: "127.0.0.1".parse().unwrap(),
-            device: device.id.clone(),
-            sku: "H619A".to_string(),
-            ble_version_hard: String::new(),
-            ble_version_soft: String::new(),
-            wifi_version_hard: String::new(),
-            wifi_version_soft: String::new(),
-        });
         let unknown = format!("Unknown ({})", donor.info.sku);
         let err = state.device_set_scene(&device, &unknown).await.unwrap_err();
         assert!(format!("{err:#}").contains("has no LAN form"));
@@ -6455,7 +6664,7 @@ mod tests {
 
         let wish = |segment| SegmentWish {
             segment,
-            rgb: (255, 0, 0),
+            rgb: Some((255, 0, 0)),
             brightness: None,
         };
         let results = tokio::time::timeout(Duration::from_secs(5), async {
@@ -6481,12 +6690,48 @@ mod tests {
         );
     }
 
+    /// revived#70: what a lamp missed is not sent again once it has been given
+    /// something else to do
+    #[tokio::test]
+    async fn a_later_command_owns_the_segments_that_were_missed() {
+        const ID: &str = "AA:BB:CC:DD:EE:FF:60:79";
+        let state: StateHandle = Arc::new(State::new());
+        drop(state.device_mut("H6079", ID).await);
+        let missed = |generation| MissedSegments {
+            generation,
+            settings: vec![(6, SegmentSetting::Colour((0, 0, 0)))],
+        };
+
+        let segment_command = state
+            .resolve_device_for_control_without_poll(ID)
+            .await
+            .unwrap();
+        let generation = segment_command.generation();
+        drop(segment_command);
+
+        // Nothing since: it would be sent, if there were a cloud to send it to
+        let err = state
+            .send_missed_segments(ID, &missed(generation))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("Platform API"), "{err:#}");
+
+        // That attempt counted as a command, as any other one does
+        let later = state.control_generation(ID).await;
+        assert_eq!(later, generation + 1);
+        assert!(!state
+            .send_missed_segments(ID, &missed(generation))
+            .await
+            .unwrap());
+        assert_eq!(state.control_generation(ID).await, later);
+    }
+
     #[tokio::test]
     async fn a_segment_command_for_an_unknown_device_gets_an_error() {
         let state: StateHandle = Arc::new(State::new());
         let wish = SegmentWish {
             segment: 0,
-            rgb: (0, 0, 0),
+            rgb: Some((0, 0, 0)),
             brightness: Some(10),
         };
         let result = tokio::time::timeout(
