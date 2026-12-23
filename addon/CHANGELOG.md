@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026.12.23.0914 — Borrowed scenes test build
+
+- Set `extra_scene_models` to `H608B` to try Bonfire (H608B) and Mysterious (H608B) over LAN.
+- Leave the setting empty to use only the light’s own scenes.
+
 ## Seventy-fifth pre-release
 
 - H6079 Floor Lamp Pro: a segment switched off no longer shows as on again for a few seconds, the lamp has 14 segments instead of 16, and its segments show as off while the lamp is off
