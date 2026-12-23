@@ -3595,6 +3595,11 @@ mod tests {
             wifi_version_hard: String::new(),
             wifi_version_soft: String::new(),
         });
+        let unknown = format!("Unknown ({})", donor.info.sku);
+        let err = state.device_set_scene(&device, &unknown).await.unwrap_err();
+        assert!(format!("{err:#}").contains("has no LAN form"));
+        assert_no_datagram(&sock).await;
+
         state.device_set_scene(&device, &label).await.unwrap();
         assert_eq!(recv_lan_pt_real(&sock).await, packets);
         let current = state.device_by_id(&device.id).await.unwrap();
