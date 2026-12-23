@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026.12.23.1732 — Upstream scene and device updates
+
+- Offer borrowed scenes only to LAN lights and keep their lists in memory.
+- Include upstream device fixes through 2026.12.23.1647.
+
 ## 2026.12.23.1719 — Dependency security updates
 
 - Update nine dependencies and bundled SQLite to address published advisories.
