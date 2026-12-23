@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026.12.23.1145 — Explicit power-on test build
+
+- Turn on H619A and H619C before applying brightness or effects so Home Assistant shows them as on while playing a scene.
+
 ## 2026.12.23.0914 — Borrowed scenes test build
 
 - Set `extra_scene_models` to `H608B` to try Bonfire (H608B) and Mysterious (H608B) over LAN.
