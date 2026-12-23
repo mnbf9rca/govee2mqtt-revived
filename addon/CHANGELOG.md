@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026.12.23.1635 — Explicit power-on scene order
+
+- Apply scene brightness before explicit power-on over LAN for lights that report off, including H61C3, H619A and H619C.
+
 ## 2026.12.23.1610 — Scene brightness test build
 
 - Set the requested scene brightness before switching on an H619A or H619C strip that reports off over LAN.
