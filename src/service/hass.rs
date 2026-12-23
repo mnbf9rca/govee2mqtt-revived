@@ -1225,6 +1225,20 @@ fn leaving_effect(
     command
 }
 
+// These strips can flash at the previous brightness while power-on is confirmed.
+fn scene_brightness_first(
+    sku: &str,
+    has_lan: bool,
+    known_on: Option<bool>,
+    command: &HassLightCommand,
+) -> bool {
+    matches!(sku, "H619A" | "H619C")
+        && has_lan
+        && known_on == Some(false)
+        && command.effect.is_some()
+        && command.brightness.is_some()
+}
+
 /// How long to wait between the power-on and the colour frame, if at all:
 /// only for a quirked lamp, over the LAN, believed to be off, and only when
 /// the command carries a colour or colour temperature and no effect
@@ -1491,18 +1505,21 @@ async fn run_light_command(
         }
     } else {
         // Without attributes, the power-on below covers it
-        let explicit_power_on = device
-            .resolve_quirk()
-            .is_some_and(|quirk| quirk.explicit_power_on);
+        let quirk = device.resolve_quirk();
+        let explicit_power_on = quirk.as_ref().is_some_and(|q| q.explicit_power_on);
         // Lamps that drop a colour arriving in the same burst as the LAN
         // power-on get switched on first and a moment to settle (revived#11)
-        let settle = power_on_colour_settle(
-            device.resolve_quirk().as_ref(),
-            device.lan_device.is_some(),
-            device.device_state().map(|s| s.on),
-            command,
-        );
-        if is_light && command.has_attributes() && (explicit_power_on || settle.is_some()) {
+        let has_lan = device.lan_device.is_some();
+        let known_on = device.device_state().map(|s| s.on);
+        let settle = power_on_colour_settle(quirk.as_ref(), has_lan, known_on, command);
+        let brightness_first = is_light
+            && explicit_power_on
+            && scene_brightness_first(&device.sku, has_lan, known_on, command);
+        if is_light
+            && command.has_attributes()
+            && (explicit_power_on || settle.is_some())
+            && !brightness_first
+        {
             state
                 .device_light_power_on(device, true)
                 .await
@@ -1583,6 +1600,12 @@ async fn run_light_command(
                 .device_set_brightness(device, brightness)
                 .await
                 .context("mqtt_light_command: state.device_set_brightness")?;
+            if brightness_first {
+                state
+                    .device_light_power_on(device, true)
+                    .await
+                    .context("mqtt_light_command: state.device_power_on")?;
+            }
             power_on = false;
         }
 
@@ -2241,6 +2264,24 @@ mod tests {
         let command = leaving_effect(&red, Some(&state(4000, 0, 0, 0)), range, true);
         assert_eq!(command.color_temp, None);
         assert_eq!(command.color, Some(DeviceColor { r: 255, g: 0, b: 0 }));
+    }
+
+    #[test]
+    fn only_off_lan_strips_set_scene_brightness_before_power_on() {
+        let scene = light_command(r#"{"state":"ON","brightness":1,"effect":"Bonfire (H608B)"}"#);
+        let first = |sku, lan, on| scene_brightness_first(sku, lan, on, &scene);
+        assert!(first("H619A", true, Some(false)));
+        assert!(first("H619C", true, Some(false)));
+        assert!(!first("H61C3", true, Some(false)));
+        assert!(!first("H619A", true, Some(true)));
+        assert!(!first("H619A", true, None));
+        assert!(!first("H619A", false, Some(false)));
+
+        let plain = light_command(r#"{"state":"ON","brightness":1}"#);
+        let effect = light_command(r#"{"state":"ON","effect":"Bonfire (H608B)"}"#);
+        let before = |cmd| scene_brightness_first("H619A", true, Some(false), cmd);
+        assert!(!before(&plain));
+        assert!(!before(&effect));
     }
 
     #[test]
